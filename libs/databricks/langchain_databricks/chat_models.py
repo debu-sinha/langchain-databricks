@@ -2,6 +2,7 @@
 
 import json
 import logging
+from functools import partial
 from operator import itemgetter
 from typing import (
     Any,
@@ -47,9 +48,12 @@ from langchain_core.output_parsers.openai_tools import (
     parse_tool_call,
 )
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
-from langchain_core.runnables import Runnable, RunnableMap, RunnablePassthrough
+from langchain_core.runnables import Runnable, RunnableLambda, RunnableMap, RunnablePassthrough
 from langchain_core.tools import BaseTool
-from langchain_core.utils.function_calling import convert_to_openai_tool
+from langchain_core.utils.function_calling import (
+    convert_to_openai_function,
+    convert_to_openai_tool,
+)
 from langchain_core.utils.pydantic import is_basemodel_subclass
 from mlflow.deployments import BaseDeploymentClient  # type: ignore
 from pydantic import BaseModel, Field
@@ -57,6 +61,67 @@ from pydantic import BaseModel, Field
 from langchain_databricks.utils import get_deployment_client
 
 logger = logging.getLogger(__name__)
+
+
+def _convert_to_openai_response_format(
+    schema: Union[Dict[str, Any], Type], strict: Optional[bool] = None
+) -> Dict[str, Any]:
+    """Convert a schema to OpenAI's response_format for Structured Outputs.
+
+    Args:
+        schema: A Pydantic model, dict schema, or OpenAI function/tool schema.
+        strict: Whether to enforce strict schema validation.
+
+    Returns:
+        A dict in the format expected by OpenAI's response_format parameter.
+    """
+    # If already in the correct format, return as-is
+    if (
+        isinstance(schema, dict)
+        and "json_schema" in schema
+        and schema.get("type") == "json_schema"
+    ):
+        return schema
+
+    # If it's a dict with name and schema keys (OpenAI function format)
+    if isinstance(schema, dict) and "name" in schema and "schema" in schema:
+        return {"type": "json_schema", "json_schema": schema}
+
+    # Convert to OpenAI function format, then to response_format
+    if strict is None:
+        if isinstance(schema, dict) and isinstance(schema.get("strict"), bool):
+            strict = schema["strict"]
+        else:
+            strict = False
+
+    function = convert_to_openai_function(schema, strict=strict)
+    function["schema"] = function.pop("parameters")
+    return {"type": "json_schema", "json_schema": function}
+
+
+def _oai_structured_outputs_parser(
+    ai_msg: AIMessage, schema: Type[BaseModel]
+) -> BaseModel:
+    """Parse AIMessage content into a Pydantic model for Structured Outputs.
+
+    Args:
+        ai_msg: The AIMessage returned by the model.
+        schema: The Pydantic model class to parse into.
+
+    Returns:
+        An instance of the schema class.
+    """
+    if not ai_msg.content:
+        raise ValueError("AI message has no content to parse")
+
+    if isinstance(ai_msg.content, str):
+        json_str = ai_msg.content
+    else:
+        # Handle list content (shouldn't happen for structured outputs)
+        json_str = str(ai_msg.content)
+
+    parsed = json.loads(json_str)
+    return schema(**parsed)
 
 
 @deprecated(
@@ -456,8 +521,11 @@ class ChatDatabricks(BaseChatModel):
         self,
         schema: Optional[Union[Dict, Type]] = None,
         *,
-        method: Literal["function_calling", "json_mode"] = "function_calling",
+        method: Literal[
+            "function_calling", "json_mode", "json_schema"
+        ] = "function_calling",
         include_raw: bool = False,
+        strict: Optional[bool] = None,
         **kwargs: Any,
     ) -> Runnable[LanguageModelInput, Union[Dict, BaseModel]]:
         """Model wrapper that returns outputs formatted to match the given schema.
@@ -472,18 +540,26 @@ class ChatDatabricks(BaseChatModel):
                 `method` is "function_calling" and `schema` is a dict, then the dict
                 must match the OpenAI function-calling spec or be a valid JSON schema
                 with top level 'title' and 'description' keys specified.
-            method: The method for steering model generation, either "function_calling"
-                or "json_mode". If "function_calling" then the schema will be converted
-                to an OpenAI function and the returned model will make use of the
-                function-calling API. If "json_mode" then OpenAI's JSON mode will be
-                used. Note that if using "json_mode" then you must include instructions
-                for formatting the output into the desired schema into the model call.
+            method: The method for steering model generation, one of:
+
+                - "function_calling": Uses OpenAI's tool-calling API (formerly called
+                  function calling). The schema will be converted to an OpenAI function.
+                - "json_schema": Uses OpenAI's Structured Outputs API with response_format.
+                  This guarantees the model output exactly matches the schema. Only
+                  supported by certain models (e.g., gpt-4o-2024-08-06 and later).
+                - "json_mode": Uses OpenAI's JSON mode. Note that if using JSON mode
+                  then you must include instructions for formatting the output into
+                  the desired schema into the model call.
+
             include_raw: If False then only the parsed structured output is returned. If
                 an error occurs during model output parsing it will be raised. If True
                 then both the raw model response (a BaseMessage) and the parsed model
                 response will be returned. If an error occurs during output parsing it
                 will be caught and returned as well. The final output is always a dict
                 with keys "raw", "parsed", and "parsing_error".
+            strict: If True, model output is guaranteed to exactly match the schema.
+                Only applicable when method is "json_schema". If None, defaults to True
+                for "json_schema" method.
 
         Returns:
             A Runnable that takes any ChatModel input and returns as output:
@@ -626,6 +702,35 @@ class ChatDatabricks(BaseChatModel):
                 #     'parsing_error': None
                 # }
 
+        Example: Structured Outputs (method="json_schema", strict=True):
+            .. code-block:: python
+
+                from langchain_databricks import ChatDatabricks
+                from pydantic import BaseModel
+
+                class AnswerWithJustification(BaseModel):
+                    '''An answer to the user question along with justification.'''
+
+                    answer: str
+                    justification: str
+
+                # Note: json_schema method requires a model that supports OpenAI's
+                # Structured Outputs API (e.g., gpt-4o-2024-08-06 or later)
+                llm = ChatDatabricks(endpoint="databricks-openai-gpt-4o")
+                structured_llm = llm.with_structured_output(
+                    AnswerWithJustification,
+                    method="json_schema",
+                    strict=True
+                )
+
+                structured_llm.invoke(
+                    "What weighs more a pound of bricks or a pound of feathers"
+                )
+                # -> AnswerWithJustification(
+                #     answer='They weigh the same',
+                #     justification='Both a pound of bricks and a pound of feathers weigh one pound.'
+                # )
+
 
         """  # noqa: E501
         if kwargs:
@@ -655,10 +760,28 @@ class ChatDatabricks(BaseChatModel):
                 if is_pydantic_schema
                 else JsonOutputParser()
             )
+        elif method == "json_schema":
+            if schema is None:
+                raise ValueError(
+                    "schema must be specified when method is 'json_schema'. "
+                    "Received None."
+                )
+            # Default to strict=True for json_schema method
+            if strict is None:
+                strict = True
+            response_format = _convert_to_openai_response_format(schema, strict=strict)
+            llm = self.bind(response_format=response_format)
+            if is_pydantic_schema:
+                # Use partial to properly capture the schema
+                output_parser = RunnableLambda(
+                    partial(_oai_structured_outputs_parser, schema=schema)
+                )
+            else:
+                output_parser = JsonOutputParser()
         else:
             raise ValueError(
-                f"Unrecognized method argument. Expected one of 'function_calling' or "
-                f"'json_mode'. Received: '{method}'"
+                f"Unrecognized method argument. Expected one of 'function_calling', "
+                f"'json_schema', or 'json_mode'. Received: '{method}'"
             )
 
         if include_raw:

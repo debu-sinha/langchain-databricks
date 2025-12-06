@@ -324,6 +324,43 @@ def test_chat_model_with_structured_output(llm, schema, method: str):
     assert isinstance(structured_llm.first, RunnableMap)
 
 
+@pytest.mark.parametrize("schema", [AnswerWithJustification, JSON_SCHEMA])
+@pytest.mark.parametrize("strict", [True, False, None])
+def test_chat_model_with_structured_output_json_schema(llm, schema, strict):
+    """Test with_structured_output using json_schema method (OpenAI Structured Outputs)."""
+    if strict is None:
+        structured_llm = llm.with_structured_output(schema, method="json_schema")
+    else:
+        structured_llm = llm.with_structured_output(
+            schema, method="json_schema", strict=strict
+        )
+
+    bind = structured_llm.first.kwargs
+    response_format = bind["response_format"]
+
+    # Verify response_format structure
+    assert response_format["type"] == "json_schema"
+    assert "json_schema" in response_format
+    assert response_format["json_schema"]["name"] == "AnswerWithJustification"
+    assert "schema" in response_format["json_schema"]
+
+    # Verify strict setting (defaults to True for json_schema method)
+    expected_strict = True if strict is None else strict
+    assert response_format["json_schema"].get("strict", False) == expected_strict
+
+    # Test with include_raw=True
+    structured_llm = llm.with_structured_output(
+        schema, method="json_schema", include_raw=True
+    )
+    assert isinstance(structured_llm.first, RunnableMap)
+
+
+def test_chat_model_with_structured_output_json_schema_requires_schema(llm):
+    """Test that json_schema method raises error when schema is None."""
+    with pytest.raises(ValueError, match="schema must be specified"):
+        llm.with_structured_output(None, method="json_schema")
+
+
 ### Test data conversion functions ###
 
 
